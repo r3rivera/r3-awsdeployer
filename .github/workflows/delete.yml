@@ -1,0 +1,79 @@
+name: Delete CloudFormation stack
+run-name: "delete ${{ inputs.action }}: ${{ inputs.stack_name || inputs.template }} (${{ inputs.region }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      template:
+        description: Template the stack was deployed from (sets the default stack name)
+        type: choice
+        required: true
+        # Keep in sync with the files in templates/ — the Validate workflow fails if they drift.
+        options:
+          - s3-bucket.yaml
+      action:
+        description: preview = run checks and list what would be deleted/kept; delete = delete the stack
+        type: choice
+        required: true
+        default: preview
+        options:
+          - preview
+          - delete
+      stack_name:
+        description: Stack name (leave blank to use the template file name)
+        type: string
+        required: false
+      region:
+        description: AWS region
+        type: string
+        required: true
+        default: us-east-1
+      confirm:
+        description: For delete, type the stack name again
+        type: string
+        required: false
+
+permissions:
+  id-token: write # required for OIDC
+  contents: read
+
+# Same group as deploy.yml so a deploy and a delete of the same stack never overlap.
+concurrency:
+  group: cfn-${{ inputs.region }}-${{ inputs.template }}
+  cancel-in-progress: false
+
+jobs:
+  delete:
+    runs-on: ubuntu-latest
+    # Must match the trust policy: repo:r3rivera/r3-awsdeployer:environment:production
+    environment: production
+    timeout-minutes: 55 # deployer role sessions last 1 hour max
+    env:
+      INPUT_TEMPLATE: ${{ inputs.template }}
+      INPUT_STACK_NAME: ${{ inputs.stack_name }}
+      AWS_REGION: ${{ inputs.region }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve inputs
+        run: bash scripts/resolve-inputs.sh
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools
+        run: pip install --quiet "cfn-lint>=1,<2" # its template parser reads DeletionPolicy
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-session-name: gha-${{ github.run_id }}
+          aws-region: ${{ inputs.region }}
+
+      - name: ${{ inputs.action == 'delete' && 'Delete stack' || 'Preview delete' }}
+        env:
+          INPUT_ACTION: ${{ inputs.action }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: bash scripts/cfn-delete.sh "$INPUT_ACTION"

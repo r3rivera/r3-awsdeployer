@@ -33,8 +33,11 @@ permissions:
   id-token: write # required for OIDC
   contents: read
 
+# Shared with delete.yml so a deploy and a delete of the same stack never overlap.
+# Keyed on region + template: expressions can't strip the extension, so keying on
+# `stack_name || template` gave the same stack two different groups.
 concurrency:
-  group: cfn-${{ inputs.region }}-${{ inputs.stack_name || inputs.template }}
+  group: cfn-${{ inputs.region }}-${{ inputs.template }}
   cancel-in-progress: false
 
 jobs:
@@ -51,32 +54,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Resolve inputs
-        run: |
-          set -euo pipefail
-          template="templates/${INPUT_TEMPLATE}"
-          [[ -f "$template" ]] || { echo "::error::$template not found"; exit 1; }
-
-          base="${INPUT_TEMPLATE%.*}"
-          stack="${INPUT_STACK_NAME:-$base}"
-          if [[ ! "$stack" =~ ^[A-Za-z][A-Za-z0-9-]{0,127}$ ]]; then
-            echo "::error::Invalid stack name '$stack' (letters, digits, hyphens; must start with a letter)"; exit 1
-          fi
-          if [[ "$stack" == "github-actions-deployer" ]]; then
-            echo "::error::Refusing to touch the deployer role's own stack"; exit 1
-          fi
-          if [[ ! "$AWS_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]]; then
-            echo "::error::Invalid region '$AWS_REGION'"; exit 1
-          fi
-
-          params=""
-          [[ -f "templates/${base}.parameters.json" ]] && params="templates/${base}.parameters.json"
-
-          {
-            echo "TEMPLATE=$template"
-            echo "STACK_NAME=$stack"
-            echo "PARAMS_FILE=$params"
-          } >> "$GITHUB_ENV"
-          echo "Template: $template | Stack: $stack | Params: ${params:-none} | Region: $AWS_REGION"
+        run: bash scripts/resolve-inputs.sh
 
       - uses: actions/setup-python@v5
         with:
