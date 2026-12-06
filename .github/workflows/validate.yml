@@ -1,0 +1,47 @@
+name: Validate templates
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - templates/**
+      - scripts/**
+      - .github/workflows/**
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools
+        run: pip install --quiet "cfn-lint>=1,<2" pyyaml
+
+      - name: Template list matches deploy.yml
+        run: bash scripts/check-template-list.sh
+
+      - name: cfn-lint
+        run: |
+          shopt -s nullglob
+          files=()
+          for f in templates/*.yaml templates/*.yml templates/*.json; do
+            [[ "$f" == *.parameters.json ]] || files+=("$f")
+          done
+          (( ${#files[@]} )) || { echo "No templates found"; exit 0; }
+          cfn-lint -- "${files[@]}"
+
+      - name: Parameter files are valid JSON
+        run: |
+          shopt -s nullglob
+          for f in templates/*.parameters.json; do
+            jq -e 'type == "array" and all(.[]; has("ParameterKey") and has("ParameterValue"))' "$f" >/dev/null \
+              || { echo "::error file=$f::Must be [{\"ParameterKey\": ..., \"ParameterValue\": ...}]"; exit 1; }
+          done

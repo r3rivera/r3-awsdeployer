@@ -1,0 +1,100 @@
+name: Deploy CloudFormation
+run-name: "${{ inputs.action }}: ${{ inputs.template }} (${{ inputs.region }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      template:
+        description: CloudFormation template (from templates/)
+        type: choice
+        required: true
+        # Keep in sync with the files in templates/ — the Validate workflow fails if they drift.
+        options:
+          - s3-bucket.yaml
+      action:
+        description: preview = show the change set only; deploy = apply it
+        type: choice
+        required: true
+        default: preview
+        options:
+          - preview
+          - deploy
+      stack_name:
+        description: Stack name (leave blank to use the template file name)
+        type: string
+        required: false
+      region:
+        description: AWS region
+        type: string
+        required: true
+        default: us-east-1
+
+permissions:
+  id-token: write # required for OIDC
+  contents: read
+
+concurrency:
+  group: cfn-${{ inputs.region }}-${{ inputs.stack_name || inputs.template }}
+  cancel-in-progress: false
+
+jobs:
+  cloudformation:
+    runs-on: ubuntu-latest
+    # Must match the trust policy: repo:r3rivera/r3-awsdeployer:environment:production
+    environment: production
+    timeout-minutes: 55 # deployer role sessions last 1 hour max
+    env:
+      INPUT_TEMPLATE: ${{ inputs.template }}
+      INPUT_STACK_NAME: ${{ inputs.stack_name }}
+      AWS_REGION: ${{ inputs.region }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve inputs
+        run: |
+          set -euo pipefail
+          template="templates/${INPUT_TEMPLATE}"
+          [[ -f "$template" ]] || { echo "::error::$template not found"; exit 1; }
+
+          base="${INPUT_TEMPLATE%.*}"
+          stack="${INPUT_STACK_NAME:-$base}"
+          if [[ ! "$stack" =~ ^[A-Za-z][A-Za-z0-9-]{0,127}$ ]]; then
+            echo "::error::Invalid stack name '$stack' (letters, digits, hyphens; must start with a letter)"; exit 1
+          fi
+          if [[ "$stack" == "github-actions-deployer" ]]; then
+            echo "::error::Refusing to touch the deployer role's own stack"; exit 1
+          fi
+          if [[ ! "$AWS_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]]; then
+            echo "::error::Invalid region '$AWS_REGION'"; exit 1
+          fi
+
+          params=""
+          [[ -f "templates/${base}.parameters.json" ]] && params="templates/${base}.parameters.json"
+
+          {
+            echo "TEMPLATE=$template"
+            echo "STACK_NAME=$stack"
+            echo "PARAMS_FILE=$params"
+          } >> "$GITHUB_ENV"
+          echo "Template: $template | Stack: $stack | Params: ${params:-none} | Region: $AWS_REGION"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Lint template
+        run: |
+          pip install --quiet "cfn-lint>=1,<2"
+          cfn-lint --regions "$AWS_REGION" -- "$TEMPLATE"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-session-name: gha-${{ github.run_id }}
+          aws-region: ${{ inputs.region }}
+
+      - name: ${{ inputs.action == 'deploy' && 'Deploy stack' || 'Preview change set' }}
+        env:
+          INPUT_ACTION: ${{ inputs.action }}
+        run: bash scripts/cfn-deploy.sh "$INPUT_ACTION"
