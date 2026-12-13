@@ -1,0 +1,40 @@
+# Copy to <your-repo>/.github/workflows/container-release.yml. Builds an image, pushes it to
+# ECR, then deploys a stack that takes the image as a parameter. Assumes:
+#   - the ECR repository exists (deploy the ecr-repository stack first: <repo>-ecr-repository)
+#   - stacks/container-function/template.yaml has a parameter `ImageUri` used as the
+#     function's Code.ImageUri (PackageType: Image, Architectures: [arm64])
+name: Container release
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        default: preview
+        options: [preview, deploy]
+
+jobs:
+  image:
+    permissions:
+      id-token: write
+      contents: read
+    uses: r3rivera/r3-awsdeployer/.github/workflows/ecr-push.yml@v1
+    with:
+      repository: ${{ github.event.repository.name }}-ecr-repository
+      context: services/container-function
+      platform: linux/arm64
+      role-arn: ${{ vars.AWS_ROLE_ARN }}
+
+  deploy:
+    needs: image
+    permissions:
+      id-token: write
+      contents: read
+    uses: r3rivera/r3-awsdeployer/.github/workflows/cfn-deploy.yml@v1
+    with:
+      stack-dir: stacks/container-function
+      stack-name: ${{ github.event.repository.name }}-container-function
+      action: ${{ inputs.action }}
+      parameter-overrides: |
+        ImageUri=${{ needs.image.outputs.image-uri }}
+      role-arn: ${{ vars.AWS_ROLE_ARN }}

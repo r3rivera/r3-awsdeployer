@@ -1,0 +1,159 @@
+# Reusable workflow: build, then deploy, a repo with the strict layout:
+#
+#   template/cfn-template.yml        the CloudFormation template (Lambda code: Code: ../src)
+#   config/params/<environment>.json {"ParamName": "value"}
+#   config/tags/<environment>.json   {"TagKey": "value"}  (stack tags)
+#   src/handler.py | src/handler.go  Lambda code (optional; Go needs src/go.mod)
+#
+#   jobs:
+#     deploy:
+#       permissions: { id-token: write, contents: read }
+#       uses: r3rivera/r3-awsdeployer/.github/workflows/build-deploy.yml@v1
+#       with:
+#         stack-name: my-app
+#         action: preview          # build, preview or deploy
+#         environment: production  # also picks the config files
+#         role-arn: ${{ vars.AWS_ROLE_ARN }}
+#
+# The build job has no AWS access. It uploads a bundle (template, built code, parameters,
+# tags) that the deploy job deploys as-is, without checking out the repo again.
+# See README.md for every input.
+name: Build and deploy
+
+on:
+  workflow_call:
+    inputs:
+      stack-name:
+        description: CloudFormation stack name. Prefix it with your app/repo name; it must be unique in the account and region.
+        type: string
+        required: true
+      action:
+        description: build (build and check only, no AWS access), preview (show the change set) or deploy.
+        type: string
+        default: preview
+      environment:
+        description: GitHub Environment in the caller's repo (must match the role's trust policy). Also picks config/params/<environment>.json and config/tags/<environment>.json.
+        type: string
+        default: production
+      role-arn:
+        description: IAM role to assume through OIDC (the deployer role). Not needed for action build.
+        type: string
+        default: ""
+      region:
+        description: AWS region.
+        type: string
+        default: us-east-1
+      parameter-overrides:
+        description: Optional Key=Value lines that add to / replace the params file's values (e.g. ImageUri=...).
+        type: string
+        default: ""
+      artifacts-bucket:
+        description: Bucket for packaged code. Blank = awsdeployer-artifacts-<account>-<region> (see bootstrap.yml).
+        type: string
+        default: ""
+    outputs:
+      stack-outputs:
+        description: The stack's outputs as a JSON object, e.g. fromJSON(needs.deploy.outputs.stack-outputs).FunctionArn
+        value: ${{ jobs.deploy.outputs.stack-outputs }}
+      lang:
+        description: Language built from src/ (python or go), or empty.
+        value: ${{ jobs.build.outputs.lang }}
+
+jobs:
+  build:
+    name: build ${{ inputs.stack-name }} (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      lang: ${{ steps.build.outputs.lang }}
+      artifact: ${{ steps.name.outputs.artifact }}
+    steps:
+      - name: Check inputs
+        env:
+          ACTION: ${{ inputs.action }}
+          ROLE_ARN: ${{ inputs.role-arn }}
+        run: |
+          [[ "$ACTION" == build || "$ACTION" == preview || "$ACTION" == deploy ]] || { echo "::error::action must be build, preview or deploy (got '$ACTION')"; exit 1; }
+          [[ "$ACTION" == build || -n "$ROLE_ARN" ]] || { echo "::error::role-arn is required for $ACTION"; exit 1; }
+
+      - name: Check out caller repo
+        uses: actions/checkout@v4
+
+      - name: Build bundle
+        id: build
+        uses: r3rivera/r3-awsdeployer/.github/actions/cfn-build@v1
+        with:
+          environment: ${{ inputs.environment }}
+          out-dir: .awsdeployer/build
+          parameter-overrides: ${{ inputs.parameter-overrides }}
+          region: ${{ inputs.region }}
+
+      - name: Pack bundle
+        id: name
+        env:
+          ARTIFACT: cfn-bundle-${{ inputs.region }}-${{ inputs.stack-name }}
+        run: |
+          # tar keeps the Go binary's executable bit, which artifacts alone would drop.
+          tar -czf "$RUNNER_TEMP/bundle.tgz" -C .awsdeployer/build .
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.artifact }}
+          path: ${{ runner.temp }}/bundle.tgz
+          retention-days: 30 # covers environment approvals, which wait up to 30 days
+          overwrite: true    # re-runs replace the bundle
+          if-no-files-found: error
+
+  deploy:
+    name: ${{ inputs.action }} ${{ inputs.stack-name }}
+    needs: build
+    if: inputs.action != 'build'
+    runs-on: ubuntu-latest
+    # Resolves to the CALLER's environment: its protection rules (required reviewers) apply,
+    # and its name is in the OIDC token the role's trust policy checks.
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 55 # deployer role sessions last 1 hour max
+    permissions:
+      id-token: write
+      contents: read
+    # Same group as cfn-deploy.yml / cfn-delete.yml so runs on one stack never overlap.
+    concurrency:
+      group: cfn-${{ inputs.region }}-${{ inputs.stack-name }}
+      cancel-in-progress: false
+    outputs:
+      stack-outputs: ${{ steps.deploy.outputs.stack-outputs }}
+    steps:
+      - name: Download bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/bundle
+
+      - name: Unpack bundle
+        run: |
+          mkdir -p .awsdeployer/build
+          tar -xzf "$RUNNER_TEMP/bundle/bundle.tgz" -C .awsdeployer/build
+          jq . .awsdeployer/build/build.json
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role-arn }}
+          role-session-name: gha-${{ github.run_id }}
+          aws-region: ${{ inputs.region }}
+          mask-aws-account-id: false # ARNs in stack outputs would otherwise be dropped from job outputs
+
+      # Overrides were merged into the bundle's parameters.json by the build job.
+      - name: ${{ inputs.action == 'deploy' && 'Deploy stack' || 'Preview change set' }}
+        id: deploy
+        uses: r3rivera/r3-awsdeployer/.github/actions/cfn-deploy@v1
+        with:
+          bundle-dir: .awsdeployer/build
+          stack-name: ${{ inputs.stack-name }}
+          action: ${{ inputs.action }}
+          region: ${{ inputs.region }}
+          artifacts-bucket: ${{ inputs.artifacts-bucket }}

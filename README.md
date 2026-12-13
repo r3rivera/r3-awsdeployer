@@ -5,13 +5,14 @@ Reusable GitHub Actions workflows for deploying to AWS. Your app repos keep thei
 | Workflow | What it does | AWS access |
 |---|---|---|
 | [`cfn-deploy.yml`](#cfn-deployyml) | Lint, build, package local code, then preview or apply a change set for one stack | yes |
+| [`build-deploy.yml`](#build-deployyml) | Build a repo with the strict layout (template, per-environment params and tags, `src/` code), then preview or apply it | deploy job only |
 | [`cfn-delete.yml`](#cfn-deleteyml) | Safety-check, preview and delete a stack your repo deployed | yes |
 | [`cfn-validate.yml`](#cfn-validateyml) | Offline checks for pull requests (cfn-lint, parameter files, dropdowns) | no |
 | [`bootstrap.yml`](#bootstrapyml) | Create the artifacts bucket for packaged code (once per region) | yes |
 | [`lambda-update-code.yml`](#lambda-update-codeyml) | Push new code to an existing Lambda function without a stack deploy | yes |
 | [`ecr-push.yml`](#ecr-pushyml) | Build a Docker image and push it to ECR; outputs the image URI | yes |
 
-Ready-to-copy caller workflows are in [`examples/caller-workflows/`](examples/caller-workflows), and example stacks in [`examples/stacks/`](examples/stacks).
+Ready-to-copy caller workflows are in [`examples/caller-workflows/`](examples/caller-workflows), example stacks in [`examples/stacks/`](examples/stacks), and example strict-layout repos for `build-deploy.yml` in [`examples/repos/`](examples/repos).
 
 ```
 r3-awsdeployer/                       your-app-repo/
@@ -21,6 +22,8 @@ r3-awsdeployer/                       your-app-repo/
   templates/          (builtin stacks)  stacks/<name>/build.sh         (optional)
   examples/                             stacks/<name>/functions/...    (code)
 ```
+
+There is also a **Claude Code skill** that teaches Claude in your app repos how to use these workflows: the required layout, the caller workflows and the template rules, plus a checker. See [Claude Code skill](#claude-code-skill).
 
 ---
 
@@ -33,6 +36,8 @@ r3-awsdeployer/                       your-app-repo/
   git tag v1.0.0 && git tag -f v1 && git push origin v1.0.0 && git push -f origin v1
   ```
 - **Protect release tags.** Add a tag ruleset for `v*` that restricts creation, update and deletion to you. The role's trust policy relies on `v*` tags (next step), so whoever can move `v1` can change what runs with AWS access.
+
+> **Account ID placeholder.** This guide writes the AWS account ID as `${AWS::AccountId}`, the CloudFormation pseudo parameter. Inside the deployer role's template, `!Sub` fills it in. Anywhere else (the IAM console, the `AWS_ROLE_ARN` repository variable), type your 12-digit account ID instead: `aws sts get-caller-identity --query Account --output text`.
 
 ### 2. The deployer role's trust policy (in AWS, outside this repo)
 When another repo calls a workflow here, its OIDC token says:
@@ -47,7 +52,7 @@ Today the role only trusts `repo:r3rivera/r3-awsdeployer:environment:production`
   "Statement": [
     {
       "Effect": "Allow",
-      "Principal": { "Federated": "arn:aws:iam::999440284167:oidc-provider/token.actions.githubusercontent.com" },
+      "Principal": { "Federated": "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com" },
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
         "StringEquals": {
@@ -79,7 +84,7 @@ Today the role only trusts `repo:r3rivera/r3-awsdeployer:environment:production`
 
 ### 3. Each caller repo
 - Create the GitHub **Environment** `production` with **required reviewers**. A called workflow's `environment:` uses the *caller's* environment, so its approval rules gate every AWS run.
-- Add a repository **variable** `AWS_ROLE_ARN` = `arn:aws:iam::999440284167:role/github-actions/github-actions-deployer`. It must be a repo variable, not an environment variable: callers pass it as an input, and the calling job has no environment.
+- Add a repository **variable** `AWS_ROLE_ARN` = `arn:aws:iam::${AWS::AccountId}:role/github-actions/github-actions-deployer`. It must be a repo variable, not an environment variable: callers pass it as an input, and the calling job has no environment.
 - Copy the workflows you need from [`examples/caller-workflows/`](examples/caller-workflows).
 
 ### 4. Each region (once)
@@ -165,6 +170,70 @@ cp -r functions/hello/. build/hello/
 pip install -q -r functions/hello/requirements.txt -t build/hello/ --platform manylinux2014_aarch64 --only-binary=:all:
 # then use Code: build/hello/ in template.yaml, and git-ignore build/
 ```
+
+### build-deploy.yml
+
+Builds and deploys a repo that follows a **fixed layout**. Use it instead of `cfn-deploy.yml` when a repo deploys one stack and keeps its parameter values and tags in per-environment files.
+
+```
+your-app-repo/
+  template/cfn-template.yml          CloudFormation template (exactly this name)
+  config/params/<environment>.json   {"ParamName": "value", ...}   parameter values
+  config/tags/<environment>.json     {"TagKey": "value", ...}      stack tags
+  src/handler.py                     Python Lambda code (+ optional src/requirements.txt)
+   or src/handler.go + src/go.mod    Go Lambda code
+```
+
+Two jobs:
+1. **build** (no AWS access, no environment): checks the layout → cfn-lint → checks the params and tags files against the template → builds `src/` → uploads a bundle as an artifact. The bundle holds the template, the built code, `parameters.json` and `tags.json` in CloudFormation's format, and `build.json` (what was built, from which commit).
+2. **deploy** (skipped for `action: build`): downloads the bundle and deploys exactly that, without checking out the repo again. It then runs the same steps as `cfn-deploy.yml`: package, change set, then preview or execute.
+
+| Input | Required | Default | Description |
+|---|---|---|---|
+| `stack-name` | yes | | Stack name. **Prefix it with your repo/app name** |
+| `action` | | `preview` | `build` (checks only, no AWS), `preview` or `deploy` |
+| `environment` | | `production` | Caller environment (must match the trust policy). **Also picks** `config/params/<environment>.json` and `config/tags/<environment>.json` |
+| `role-arn` | for preview/deploy | | Pass `${{ vars.AWS_ROLE_ARN }}` |
+| `region` | | `us-east-1` | |
+| `parameter-overrides` | | | `Key=Value` lines that add to or replace values from the params file. They are merged at build time |
+| `artifacts-bucket` | | `awsdeployer-artifacts-<account>-<region>` | Bucket for packaged code |
+
+| Output | Description |
+|---|---|
+| `stack-outputs` | The stack's outputs as JSON |
+| `lang` | `python`, `go`, or empty when nothing was built from `src/` |
+
+```yaml
+jobs:
+  deploy:
+    permissions: { id-token: write, contents: read }
+    uses: r3rivera/r3-awsdeployer/.github/workflows/build-deploy.yml@v1
+    with:
+      stack-name: my-app-production
+      action: ${{ inputs.action }}
+      environment: production
+      role-arn: ${{ vars.AWS_ROLE_ARN }}
+```
+
+The build fails when:
+- a required file is missing, or the template is named anything but `cfn-template.yml`;
+- the params file sets a key that isn't a template parameter, or leaves out a parameter that has no `Default`;
+- a tag is `managed-by`, `source-repo`, `deployer-protected` or starts with `aws:`, or there are more than 48 tags;
+- a function's local code path isn't `../src` (the real path from `template/`, so cfn-lint and local tools still work);
+- functions use `Code: ../src` but `src/` has no handler, or has both `handler.py` and `handler.go`.
+
+Values in the params and tags files may be strings, numbers or booleans. Params may also be lists, which become comma-separated strings (`CommaDelimitedList`).
+
+**Lambda code.** Point functions at `Code: ../src` (SAM: `CodeUri: ../src`). The bundle keeps the same relative layout, so that path finds the built code:
+
+| `src/` | Template | Build |
+|---|---|---|
+| `handler.py` | `Runtime: python3.X`, `Handler: handler.<function>` | Copies `src/` (without `tests/`, `__pycache__`), then `pip install -r src/requirements.txt` for the function's Python version and architecture (binary wheels only) |
+| `handler.go` (`package main`) + `go.mod` | `Runtime: provided.al2023`, `Handler: bootstrap` | `GOOS=linux go build -tags lambda.norpc` → `bootstrap`, for the function's architecture |
+
+Every function that uses `../src` shares the same code, runtime and architecture; the `Handler` can differ between functions. See [`examples/repos/python-lambda`](examples/repos/python-lambda) and [`examples/repos/go-lambda`](examples/repos/go-lambda), and copy [`examples/caller-workflows/build-deploy.yml`](examples/caller-workflows/build-deploy.yml). That workflow runs `build` on pull requests and `preview` on pushes to main, and the dispatch form can deploy.
+
+**Tags** in `tags.json` become stack tags next to `managed-by` and `source-repo`, and CloudFormation copies them onto every resource that supports tags. Changing only tags updates the stack only when some resource takes the new tags.
 
 ### cfn-delete.yml
 
@@ -285,7 +354,7 @@ Builds an image from your repo with Buildx and pushes it to an existing ECR repo
 
 | Output | Example |
 |---|---|
-| `image-uri` | `999440284167.dkr.ecr.us-east-1.amazonaws.com/repo@sha256:…` (pinned by digest: use this for deploys) |
+| `image-uri` | `${AWS::AccountId}.dkr.ecr.us-east-1.amazonaws.com/repo@sha256:…` (pinned by digest: use this for deploys) |
 | `image-tag-uri` | `…/repo:<sha>` |
 | `digest` | `sha256:…` |
 
@@ -334,17 +403,69 @@ The role's permissions boundary enforces these rules. A template that breaks the
 
 ---
 
+## Claude Code skill
+
+This repo is also a Claude Code **plugin marketplace** ([`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json)) with one plugin, [`awsdeployer`](plugins/awsdeployer). Its skill teaches Claude, working in your app repo:
+- which workflow to use;
+- the folder structure and config files the workflow needs (`template/cfn-template.yml`, `config/params/<env>.json`, `config/tags/<env>.json`, `src/handler.py|go`, or `stacks/<name>/`);
+- how to write the caller workflow;
+- the deployer role's template rules;
+- how to fix failed runs.
+
+It also ships starter files and an offline checker. Claude uses the skill on its own when you ask things like "set this repo up to deploy with r3-awsdeployer", "add a staging environment" or "why did the build-deploy run fail?". You can also call it directly with `/awsdeployer:awsdeployer`.
+
+You need Claude Code and read access to this GitHub repo. When it's private, `git clone` of it must work on your machine (for example after `gh auth login`).
+
+### Install it for yourself
+In Claude Code, from any folder:
+```
+/plugin marketplace add r3rivera/r3-awsdeployer
+/plugin install awsdeployer@r3-awsdeployer
+```
+(Claude Code 2.1.275+ can do it in one step: `/plugin install awsdeployer --marketplace r3rivera/r3-awsdeployer`.) Or, from a shell: `claude plugin marketplace add r3rivera/r3-awsdeployer && claude plugin install awsdeployer@r3-awsdeployer`. Restart Claude Code to load it.
+
+### Install it for everyone working on an app repo
+Commit this to the app repo's `.claude/settings.json`. When people trust the folder, Claude Code offers to add the marketplace and enable the plugin:
+```json
+{
+  "extraKnownMarketplaces": {
+    "r3-awsdeployer": {
+      "source": { "source": "github", "repo": "r3rivera/r3-awsdeployer" }
+    }
+  },
+  "enabledPlugins": {
+    "awsdeployer@r3-awsdeployer": true
+  }
+}
+```
+
+### Or copy the skill into the app repo
+No plugin install needed: copy [`plugins/awsdeployer/skills/awsdeployer/`](plugins/awsdeployer/skills/awsdeployer) to `<app-repo>/.claude/skills/awsdeployer/` and commit it. Claude Code loads project skills automatically (invoke as `/awsdeployer`). The copy won't update itself; copy it again after a new release.
+
+### Updating
+`/plugin marketplace update r3-awsdeployer`, then restart. The plugin follows this repo's default branch. Bump `version` in [`plugins/awsdeployer/.claude-plugin/plugin.json`](plugins/awsdeployer/.claude-plugin/plugin.json) and in the marketplace entry together when the skill changes, so installed copies see an update.
+
+### Using it
+In the app repo, ask Claude, for example:
+- "Set this repo up to deploy a Python Lambda with r3-awsdeployer." Claude copies the starter `template/`, `config/`, `src/` and `.github/workflows/build-deploy.yml`, renames them for your app, runs the checker, and lists the GitHub/AWS steps only you can do (the `AWS_ROLE_ARN` variable, Environments, the trust policy, bootstrap).
+- "Add a staging environment" / "add a MemorySize parameter" / "add a Go handler".
+- "Check this repo against the awsdeployer layout." This runs `python3 <skill>/scripts/check-repo.py .`, which mirrors the build job's checks and checks caller workflows (`@v1` pin, `id-token: write`, `role-arn`).
+
+---
+
 ## Working on this repo
 
 - **Scripts** (`scripts/`) are used through the composite actions in `.github/actions/`. Reusable workflows reference those actions as `r3rivera/r3-awsdeployer/.github/actions/<name>@v1`. A workflow can't check this repo out when the repo is private, and the runner *can* fetch actions from it. The trade-off: a workflow pinned to `@v1.0.0` still runs the actions from the current `v1` tag.
 - **Releases:** non-breaking change → new `v1.x.y` tag and move `v1`. Breaking change (renamed inputs, new required inputs) → change the actions' refs in the workflows to `@v2` and tag `v2`.
 - **Testing changes:** [`self-test.yml`](.github/workflows/self-test.yml) runs on PRs using the *local* actions. It checks the example stacks and dropdowns, lints the builtin templates, runs actionlint and shellcheck, and tests input validation. A real AWS run needs a tag: push a pre-release tag such as `v1.3.0-rc1` and call it from a caller repo. It matches `refs/tags/v*`, but the reusable workflows still use actions at `@v1`.
+- **The Claude Code skill** ([`plugins/awsdeployer/skills/awsdeployer/`](plugins/awsdeployer/skills/awsdeployer)) documents the caller side. When a workflow's inputs, the strict layout or the build rules change, update `SKILL.md`, its `references/` and `scripts/check-repo.py`, and run `claude plugin validate --strict .`. Its `assets/` must match `examples/repos/` and `examples/caller-workflows/` exactly (self-test runs `diff -r`).
 - **Locally:**
   ```bash
   pip install "cfn-lint>=1,<2" pyyaml
   bash scripts/check-stacks.sh examples/stacks/*
   bash scripts/check-stack-list.sh examples/stacks stack examples/caller-workflows/deploy.yml examples/caller-workflows/delete.yml
   cfn-lint -- templates/*.yaml
+  REPO_DIR=examples/repos/python-lambda OUT_DIR=.awsdeployer/py CONFIG_ENV=production bash scripts/cfn-build.sh
   ```
   With AWS credentials, `TEMPLATE=… STACK_NAME=… AWS_REGION=… bash scripts/cfn-deploy.sh preview` works from a laptop (stacks are then tagged `source-repo=local`).
 

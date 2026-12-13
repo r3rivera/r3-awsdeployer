@@ -45,3 +45,75 @@ jobs:
           INPUT_STACK_NAME=github-actions-deployer bash scripts/resolve-inputs.sh && exit 1
           INPUT_STACK_NAME='bad name' bash scripts/resolve-inputs.sh && exit 1
           INPUT_STACK_NAME=ok INPUT_BUILTIN=artifacts-bucket bash scripts/resolve-inputs.sh
+          # bundle-dir: a built bundle resolves; a missing or escaping one does not.
+          mkdir -p "$RUNNER_TEMP/b" && cd "$RUNNER_TEMP/b" && mkdir -p ok/template && touch ok/template/cfn-template.yml ok/parameters.json ok/tags.json
+          INPUT_STACK_NAME=ok INPUT_BUNDLE_DIR=ok bash "$GITHUB_WORKSPACE/scripts/resolve-inputs.sh"
+          INPUT_STACK_NAME=ok INPUT_BUNDLE_DIR=missing bash "$GITHUB_WORKSPACE/scripts/resolve-inputs.sh" && exit 1
+          INPUT_STACK_NAME=ok INPUT_BUNDLE_DIR=../b/ok bash "$GITHUB_WORKSPACE/scripts/resolve-inputs.sh" && exit 1
+          true
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: examples/repos/go-lambda/src/go.mod
+          cache-dependency-path: examples/repos/go-lambda/src/go.sum
+
+      - name: Build example repos (strict layout)
+        run: |
+          for ex in examples/repos/*/; do
+            for env_file in "$ex"config/params/*.json; do
+              env=$(basename "$env_file" .json)
+              echo "::group::$ex ($env)"
+              REPO_DIR="$ex" OUT_DIR=".awsdeployer/$(basename "$ex")-$env" CONFIG_ENV="$env" bash scripts/cfn-build.sh
+              echo "::endgroup::"
+            done
+          done
+          test -x .awsdeployer/go-lambda-production/src/bootstrap
+          test -f .awsdeployer/python-lambda-production/src/handler.py
+
+      - name: cfn-build.sh rejects layout and config errors
+        run: |
+          bad="$RUNNER_TEMP/bad"
+          try() { # <description> <command to break the copy>; the build must then fail
+            rm -rf "$bad" && cp -R examples/repos/python-lambda "$bad" && (cd "$bad" && eval "$2")
+            if REPO_DIR="$bad" OUT_DIR=.awsdeployer/bad CONFIG_ENV=production bash scripts/cfn-build.sh; then
+              echo "::error::cfn-build.sh accepted: $1"; exit 1
+            fi
+          }
+          try "unknown parameter"     'echo "{\"Environment\":\"x\",\"Nope\":1}" > config/params/production.json'
+          try "missing parameter"     'echo "{}" > config/params/production.json'
+          try "reserved tag"          'echo "{\"source-repo\":\"x\"}" > config/tags/production.json'
+          try "missing tags file"     'rm config/tags/production.json'
+          try "wrong template name"   'mv template/cfn-template.yml template/cfn-template.yaml'
+          try "code outside src"      'sed -i "s#Code: ../src#Code: ../lambda#" template/cfn-template.yml'
+          try "two handlers"          'touch src/handler.go'
+          try "no handler"            'rm src/handler.py'
+          try "wrong handler name"    'sed -i "s#Handler: handler.handler#Handler: index.handler#" template/cfn-template.yml'
+          REPO_DIR=examples/repos/python-lambda OUT_DIR=.awsdeployer/bad CONFIG_ENV=../x bash scripts/cfn-build.sh && exit 1
+          true
+
+      - name: Claude Code skill (plugins/awsdeployer)
+        run: |
+          skill=plugins/awsdeployer/skills/awsdeployer
+          jq -e '.plugins[] | select(.name == "awsdeployer")' .claude-plugin/marketplace.json >/dev/null
+          [[ "$(jq -r .version plugins/awsdeployer/.claude-plugin/plugin.json)" == \
+             "$(jq -r '.plugins[] | select(.name == "awsdeployer") | .version' .claude-plugin/marketplace.json)" ]] \
+            || { echo "::error::plugin.json and marketplace.json versions differ"; exit 1; }
+          # Starter files must be exactly the examples the self-test builds above.
+          diff -r examples/repos/python-lambda "$skill/assets/python-lambda"
+          diff -r examples/repos/go-lambda "$skill/assets/go-lambda"
+          diff -r examples/caller-workflows "$skill/assets/workflows"
+          # The checker passes on the starters (with the caller workflow in place) and the stacks examples.
+          for ex in python-lambda go-lambda; do
+            repo="$RUNNER_TEMP/skill-$ex"
+            cp -R "$skill/assets/$ex" "$repo" && mkdir -p "$repo/.github/workflows"
+            cp "$skill/assets/workflows/build-deploy.yml" "$repo/.github/workflows/"
+            python3 "$skill/scripts/check-repo.py" "$repo"
+          done
+          repo="$RUNNER_TEMP/skill-stacks"
+          mkdir -p "$repo/.github/workflows" && cp -R examples/stacks "$repo/stacks"
+          cp "$skill"/assets/workflows/{deploy,delete,validate}.yml "$repo/.github/workflows/"
+          python3 "$skill/scripts/check-repo.py" "$repo"
+          # ... and fails on a broken one.
+          sed -i 's#Code: ../src#Code: ../lambda#' "$RUNNER_TEMP/skill-python-lambda/template/cfn-template.yml"
+          python3 "$skill/scripts/check-repo.py" "$RUNNER_TEMP/skill-python-lambda" && exit 1
+          true

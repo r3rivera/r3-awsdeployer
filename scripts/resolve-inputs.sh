@@ -6,6 +6,8 @@
 #      AWS_REGION         required
 #      INPUT_STACK_DIR    folder in the caller's repo holding template.yaml (+ optional parameters.json)
 #      INPUT_BUILTIN      or: name of a template shipped in this repo's templates/ folder
+#      INPUT_BUNDLE_DIR   or: a bundle made by cfn-build.sh (template/cfn-template.yml,
+#                         parameters.json, tags.json); also writes TAGS_FILE
 #      GITHUB_ENV         where results go (stdout if unset)
 set -euo pipefail
 : "${INPUT_STACK_NAME:?stack-name is required}" "${AWS_REGION:?region is required}"
@@ -24,7 +26,19 @@ if [[ ! "$AWS_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]]; then
 fi
 
 params=""
-if [[ -n "${INPUT_BUILTIN:-}" ]]; then
+tags=""
+if [[ -n "${INPUT_BUNDLE_DIR:-}" ]]; then
+  dir="${INPUT_BUNDLE_DIR%/}"
+  if [[ "$dir" == /* || "/$dir/" == */../* ]]; then
+    echo "::error::bundle-dir must be a relative path inside the repo without '..' (got '$dir')"; exit 1
+  fi
+  template="${dir}/template/cfn-template.yml"
+  params="${dir}/parameters.json"
+  tags="${dir}/tags.json"
+  for f in "$template" "$params" "$tags"; do
+    [[ -f "$f" ]] || { echo "::error::$f not found; is $dir a bundle made by the cfn-build action?"; exit 1; }
+  done
+elif [[ -n "${INPUT_BUILTIN:-}" ]]; then
   [[ "$INPUT_BUILTIN" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "::error::Invalid builtin template '$INPUT_BUILTIN'"; exit 1; }
   template="$root/templates/${INPUT_BUILTIN}.yaml"
   [[ -f "$template" ]] || { echo "::error::No builtin template '$INPUT_BUILTIN'"; exit 1; }
@@ -44,5 +58,6 @@ fi
   echo "TEMPLATE=$template"
   echo "STACK_NAME=$stack"
   echo "PARAMS_FILE=$params"
+  echo "TAGS_FILE=$tags"
 } >> "$env_file"
-echo "Template: $template | Stack: $stack | Params: ${params:-none} | Region: $AWS_REGION"
+echo "Template: $template | Stack: $stack | Params: ${params:-none} | Tags: ${tags:-none} | Region: $AWS_REGION"

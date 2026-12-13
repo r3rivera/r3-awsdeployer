@@ -1,0 +1,5 @@
+{
+  "Environment": "production",
+  "LogRetentionDays": 90,
+  "MemorySize": 256
+}

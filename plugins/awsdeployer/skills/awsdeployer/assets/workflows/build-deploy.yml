@@ -1,0 +1,48 @@
+# Copy to <your-repo>/.github/workflows/build-deploy.yml. Expects the strict layout
+# (see examples/repos/python-lambda or examples/repos/go-lambda):
+#
+#   template/cfn-template.yml
+#   config/params/<environment>.json
+#   config/tags/<environment>.json
+#   src/handler.py  or  src/handler.go + src/go.mod
+#
+# Pull requests run the build only (no AWS access); pushes to main preview; the
+# dispatch form can deploy. Each environment needs a GitHub Environment of the same
+# name that the deployer role's trust policy allows.
+name: Build and deploy
+run-name: "${{ github.event_name == 'workflow_dispatch' && format('{0}: {1}', inputs.action, inputs.environment) || github.event_name }}"
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: build = check only; preview = show the change set; deploy = apply it
+        type: choice
+        default: preview
+        options: [build, preview, deploy]
+      environment:
+        description: Environment (picks config/params/<env>.json and config/tags/<env>.json)
+        type: choice
+        default: production
+        options: [production]
+      region:
+        description: AWS region
+        type: string
+        default: us-east-1
+
+jobs:
+  build-deploy:
+    permissions:
+      id-token: write
+      contents: read
+    uses: r3rivera/r3-awsdeployer/.github/workflows/build-deploy.yml@v1
+    with:
+      # Prefixed with the repo name: stack names are shared by every repo deploying to the account.
+      stack-name: ${{ github.event.repository.name }}-${{ inputs.environment || 'production' }}
+      action: ${{ inputs.action || (github.event_name == 'pull_request' && 'build') || 'preview' }}
+      environment: ${{ inputs.environment || 'production' }}
+      region: ${{ inputs.region || 'us-east-1' }}
+      role-arn: ${{ vars.AWS_ROLE_ARN }}

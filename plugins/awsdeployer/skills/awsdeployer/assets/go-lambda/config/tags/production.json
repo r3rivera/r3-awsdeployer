@@ -1,0 +1,5 @@
+{
+  "environment": "production",
+  "app": "go-lambda",
+  "cost-center": "1234"
+}

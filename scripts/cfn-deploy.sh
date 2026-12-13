@@ -11,6 +11,7 @@
 # Env:   TEMPLATE, STACK_NAME, AWS_REGION
 #        PARAMS_FILE       optional [{"ParameterKey","ParameterValue"}] file
 #        PARAM_OVERRIDES   optional, one Key=Value per line; added to / replacing PARAMS_FILE values
+#        TAGS_FILE         optional [{"Key","Value"}] file of extra stack tags (made by cfn-build.sh)
 #        ARTIFACTS_BUCKET  optional; default awsdeployer-artifacts-<account>-<region>,
 #                          created by the bootstrap workflow
 #        GITHUB_OUTPUT     if set, receives stack-outputs=<JSON object of the stack's outputs>
@@ -53,6 +54,16 @@ if [[ "$params_json" != '[]' ]]; then
   echo "$params_json" > "$params_file"
   echo "Parameters: $(jq -r 'map(.ParameterKey) | join(", ")' <<<"$params_json")"
 fi
+
+# --- Stack tags: ours + TAGS_FILE --------------------------------------------
+# Passed as JSON, so values may contain commas and spaces.
+tags_file="$(mktemp -d)/tags.json"
+jq -n --arg repo "${GITHUB_REPOSITORY:-local}" --slurpfile extra "${TAGS_FILE:-/dev/null}" '
+  ($extra[0] // []) as $x
+  | if any($x[]; .Key == "managed-by" or .Key == "source-repo" or .Key == "deployer-protected")
+    then error("TAGS_FILE may not set managed-by, source-repo or deployer-protected") else . end
+  | [{Key: "managed-by", Value: "github-actions"}, {Key: "source-repo", Value: $repo}] + $x' > "$tags_file"
+[[ -n "${TAGS_FILE:-}" ]] && echo "Tags: $(jq -r 'map(.Key) | join(", ")' "$tags_file")"
 
 # --- Package local artifacts -------------------------------------------------
 if [[ -z "${ARTIFACTS_BUCKET:-}" ]]; then
@@ -127,7 +138,7 @@ args=(
   --change-set-type "$cs_type"
   --template-body "file://$packaged"
   --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND
-  --tags "Key=managed-by,Value=github-actions" "Key=source-repo,Value=${GITHUB_REPOSITORY:-local}"
+  --tags "file://$tags_file"
 )
 [[ -n "$params_file" ]] && args+=(--parameters "file://$params_file")
 

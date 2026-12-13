@@ -1,0 +1,24 @@
+# Copy to <your-repo>/.github/workflows/lambda-code.yml. Pushes code to an existing function
+# (created earlier by deploy.yml) without a stack deploy.
+name: Update Lambda code
+
+on:
+  workflow_dispatch:
+    inputs:
+      function:
+        description: Function folder in stacks/lambda-function/functions/
+        type: choice
+        options: [hello, worker]
+
+jobs:
+  code:
+    permissions:
+      id-token: write
+      contents: read
+    uses: r3rivera/r3-awsdeployer/.github/workflows/lambda-update-code.yml@v1
+    with:
+      # Function names in the example template are <stack-name>-<function>.
+      function-name: ${{ github.event.repository.name }}-lambda-function-${{ inputs.function }}
+      code-path: stacks/lambda-function/functions/${{ inputs.function }}
+      publish: true
+      role-arn: ${{ vars.AWS_ROLE_ARN }}

@@ -1,0 +1,39 @@
+# Copy to <your-repo>/.github/workflows/deploy.yml. Expects stacks/<name>/template.yaml in your repo.
+# Keep the `stack` options in sync with your stacks/ folders (validate.yml checks it).
+name: Deploy
+run-name: "${{ inputs.action }}: ${{ inputs.stack }} (${{ inputs.region }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      stack:
+        description: Stack to deploy (a folder in stacks/)
+        type: choice
+        required: true
+        options:
+          - ecr-repository
+          - lambda-function
+          - s3-bucket
+      action:
+        description: preview = show the change set only; deploy = apply it
+        type: choice
+        default: preview
+        options: [preview, deploy]
+      region:
+        description: AWS region
+        type: string
+        default: us-east-1
+
+jobs:
+  deploy:
+    permissions:
+      id-token: write
+      contents: read
+    uses: r3rivera/r3-awsdeployer/.github/workflows/cfn-deploy.yml@v1
+    with:
+      stack-dir: stacks/${{ inputs.stack }}
+      # Prefixed with the repo name: stack names are shared by every repo deploying to the account.
+      stack-name: ${{ github.event.repository.name }}-${{ inputs.stack }}
+      action: ${{ inputs.action }}
+      region: ${{ inputs.region }}
+      role-arn: ${{ vars.AWS_ROLE_ARN }}

@@ -15,6 +15,10 @@ inputs:
     description: Instead of stack-dir, a template shipped in this repo's templates/ folder (e.g. artifacts-bucket).
     required: false
     default: ""
+  bundle-dir:
+    description: Instead of stack-dir, a bundle made by the cfn-build action (template, parameters.json, tags.json).
+    required: false
+    default: ""
   action:
     description: preview or deploy.
     required: false
@@ -45,11 +49,12 @@ runs:
         INPUT_STACK_NAME: ${{ inputs.stack-name }}
         INPUT_STACK_DIR: ${{ inputs.stack-dir }}
         INPUT_BUILTIN: ${{ inputs.builtin-template }}
+        INPUT_BUNDLE_DIR: ${{ inputs.bundle-dir }}
         AWS_REGION: ${{ inputs.region }}
         ACTION: ${{ inputs.action }}
       run: |
         [[ "$ACTION" == preview || "$ACTION" == deploy ]] || { echo "::error::action must be preview or deploy (got '$ACTION')"; exit 1; }
-        [[ -n "$INPUT_STACK_DIR" || -n "$INPUT_BUILTIN" ]] || { echo "::error::Give stack-dir or builtin-template"; exit 1; }
+        [[ -n "$INPUT_STACK_DIR" || -n "$INPUT_BUILTIN" || -n "$INPUT_BUNDLE_DIR" ]] || { echo "::error::Give stack-dir, builtin-template or bundle-dir"; exit 1; }
         bash "$GITHUB_ACTION_PATH/../../../scripts/resolve-inputs.sh"
 
     - name: Preview or deploy

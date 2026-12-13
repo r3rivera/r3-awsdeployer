@@ -1,0 +1,17 @@
+{
+  "name": "r3-awsdeployer",
+  "owner": {
+    "name": "r3rivera"
+  },
+  "metadata": {
+    "description": "Claude Code plugins for repos that deploy to AWS with the r3-awsdeployer reusable workflows."
+  },
+  "plugins": [
+    {
+      "name": "awsdeployer",
+      "source": "./plugins/awsdeployer",
+      "description": "Teaches Claude the repo layout, config files and caller workflows needed to deploy to AWS with r3rivera/r3-awsdeployer, with starter files and an offline layout checker.",
+      "version": "1.0.0"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "environment": "dev",
+  "app": "python-lambda",
+  "cost-center": "1234"
+}
