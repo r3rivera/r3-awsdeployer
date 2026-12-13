@@ -1,0 +1,41 @@
+# Copy to <your-repo>/.github/workflows/delete.yml.
+name: Delete stack
+run-name: "delete ${{ inputs.action }}: ${{ inputs.stack }} (${{ inputs.region }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      stack:
+        description: Stack folder the stack was deployed from
+        type: choice
+        required: true
+        options:
+          - ecr-repository
+          - lambda-function
+          - s3-bucket
+      action:
+        description: preview = run checks and list what would be deleted/kept; delete = delete it
+        type: choice
+        default: preview
+        options: [preview, delete]
+      region:
+        description: AWS region
+        type: string
+        default: us-east-1
+      confirm:
+        description: For delete, type the full stack name (<repo>-<stack>)
+        type: string
+        required: false
+
+jobs:
+  delete:
+    permissions:
+      id-token: write
+      contents: read
+    uses: r3rivera/r3-awsdeployer/.github/workflows/cfn-delete.yml@v1
+    with:
+      stack-name: ${{ github.event.repository.name }}-${{ inputs.stack }}
+      action: ${{ inputs.action }}
+      confirm: ${{ inputs.confirm }}
+      region: ${{ inputs.region }}
+      role-arn: ${{ vars.AWS_ROLE_ARN }}

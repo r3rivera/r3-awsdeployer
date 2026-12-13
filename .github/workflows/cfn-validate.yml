@@ -1,0 +1,53 @@
+# Reusable workflow: offline checks for the caller's stack folders, for pull requests.
+# No AWS credentials, no environment.
+#
+#   on: pull_request
+#   jobs:
+#     validate:
+#       permissions: { contents: read }
+#       uses: r3rivera/r3-awsdeployer/.github/workflows/cfn-validate.yml@v1
+#       with:
+#         stack-dirs: stacks/*
+#         dropdown-workflows: .github/workflows/deploy.yml .github/workflows/delete.yml
+name: CloudFormation validate
+
+on:
+  workflow_call:
+    inputs:
+      stack-dirs:
+        description: Stack folders or glob patterns (space or newline separated).
+        type: string
+        default: stacks/*
+      region:
+        description: Lint against this region's resource definitions. Blank = us-east-1.
+        type: string
+        default: ""
+      dropdown-workflows:
+        description: Optional workflow files whose choice input must list exactly the folders in dropdown-root.
+        type: string
+        default: ""
+      dropdown-root:
+        description: Folder whose subfolders the dropdown must list.
+        type: string
+        default: stacks
+      dropdown-input:
+        description: Name of the workflow_dispatch choice input to check.
+        type: string
+        default: stack
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: r3rivera/r3-awsdeployer/.github/actions/cfn-check@v1
+        with:
+          stack-dirs: ${{ inputs.stack-dirs }}
+          region: ${{ inputs.region }}
+          dropdown-workflows: ${{ inputs.dropdown-workflows }}
+          dropdown-root: ${{ inputs.dropdown-root }}
+          dropdown-input: ${{ inputs.dropdown-input }}

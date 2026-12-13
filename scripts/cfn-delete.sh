@@ -83,6 +83,7 @@ resources=$(cfn list-stack-resources --stack-name "$stack_id" --output json |
 # Buckets that will be deleted must be empty, or the delete fails partway through.
 while IFS=$'\t' read -r logical bucket; do
   [[ -z "$bucket" ]] && continue
+  # shellcheck disable=SC2016 # backticks are JMESPath literals, not shell
   if objs=$(aws s3api list-object-versions --bucket "$bucket" --max-keys 1 --no-paginate \
               --query 'length([Versions || `[]`, DeleteMarkers || `[]`][])' --output text 2>&1); then
     if [[ "$objs" != 0 ]]; then

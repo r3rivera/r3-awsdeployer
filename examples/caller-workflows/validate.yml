@@ -1,0 +1,16 @@
+# Copy to <your-repo>/.github/workflows/validate.yml. Offline checks on every PR; no AWS access.
+name: Validate stacks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  validate:
+    permissions:
+      contents: read
+    uses: r3rivera/r3-awsdeployer/.github/workflows/cfn-validate.yml@v1
+    with:
+      stack-dirs: stacks/*
+      dropdown-workflows: .github/workflows/deploy.yml .github/workflows/delete.yml

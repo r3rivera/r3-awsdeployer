@@ -1,0 +1,151 @@
+# Reusable workflow: push new code to an EXISTING Lambda function without a stack deploy.
+# Faster than cfn-deploy, but the function's code then differs from what CloudFormation last
+# deployed: commit the same code and the next cfn-deploy is a no-op; deploy older code and
+# it is rolled back. Prefer cfn-deploy for anything that also changes configuration.
+#
+#   jobs:
+#     code:
+#       permissions: { id-token: write, contents: read }
+#       uses: r3rivera/r3-awsdeployer/.github/workflows/lambda-update-code.yml@v1
+#       with:
+#         function-name: my-app-hello
+#         code-path: stacks/lambda-function/functions/hello
+#         role-arn: ${{ vars.AWS_ROLE_ARN }}
+name: Lambda code update
+
+on:
+  workflow_call:
+    inputs:
+      function-name:
+        description: Function name or ARN.
+        type: string
+        required: true
+      code-path:
+        description: Folder to zip (its contents become the zip root) or a ready-made .zip, relative to the caller's repo.
+        type: string
+        required: true
+      role-arn:
+        description: IAM role to assume through OIDC (the deployer role).
+        type: string
+        required: true
+      build-script:
+        description: Optional script (relative path) run from its own folder before zipping, without AWS credentials.
+        type: string
+        default: ""
+      publish:
+        description: Publish a new version after updating.
+        type: boolean
+        default: false
+      alias:
+        description: Optional alias to point at the new version (requires publish).
+        type: string
+        default: ""
+      region:
+        description: AWS region.
+        type: string
+        default: us-east-1
+      environment:
+        description: GitHub Environment in the caller's repo. Must match the role's trust policy.
+        type: string
+        default: production
+    outputs:
+      version:
+        description: Published version number, or $LATEST when publish is false.
+        value: ${{ jobs.update.outputs.version }}
+      code-sha256:
+        description: CodeSha256 of the uploaded package.
+        value: ${{ jobs.update.outputs.code-sha256 }}
+
+jobs:
+  update:
+    name: update code ${{ inputs.function-name }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+      contents: read
+    concurrency:
+      group: lambda-${{ inputs.region }}-${{ inputs.function-name }}
+      cancel-in-progress: false
+    outputs:
+      version: ${{ steps.update.outputs.version }}
+      code-sha256: ${{ steps.update.outputs.code-sha256 }}
+    env:
+      FUNCTION: ${{ inputs.function-name }}
+      CODE_PATH: ${{ inputs.code-path }}
+      BUILD_SCRIPT: ${{ inputs.build-script }}
+      PUBLISH: ${{ inputs.publish }}
+      ALIAS: ${{ inputs.alias }}
+    steps:
+      - name: Check inputs
+        run: |
+          fn_re='^(arn:aws[a-z-]*:lambda:[a-z0-9-]+:[0-9]{12}:function:)?[A-Za-z0-9_-]{1,64}$'
+          [[ "$FUNCTION" =~ $fn_re ]] || { echo "::error::Invalid function-name '$FUNCTION'"; exit 1; }
+          for p in "$CODE_PATH" "$BUILD_SCRIPT"; do
+            if [[ "$p" == /* || "/$p/" == */../* ]]; then
+              echo "::error::Paths must be relative to the repo, without '..' (got '$p')"; exit 1
+            fi
+          done
+          if [[ -n "$ALIAS" && "$PUBLISH" != true ]]; then
+            echo "::error::alias requires publish: true"; exit 1
+          fi
+          [[ -z "$ALIAS" || "$ALIAS" =~ ^[A-Za-z][A-Za-z0-9_-]{0,127}$ ]] || { echo "::error::Invalid alias '$ALIAS'"; exit 1; }
+
+      - name: Check out caller repo
+        uses: actions/checkout@v4
+
+      - name: Build
+        if: inputs.build-script != ''
+        run: (cd "$(dirname "$BUILD_SCRIPT")" && bash "$(basename "$BUILD_SCRIPT")")
+
+      - name: Package
+        run: |
+          zip_file="$RUNNER_TEMP/function.zip"
+          if [[ -d "$CODE_PATH" ]]; then
+            (cd "$CODE_PATH" && zip -qr -X "$zip_file" .)
+          elif [[ -f "$CODE_PATH" && "$CODE_PATH" == *.zip ]]; then
+            cp "$CODE_PATH" "$zip_file"
+          else
+            echo "::error::$CODE_PATH is neither a folder nor a .zip file"; exit 1
+          fi
+          size=$(wc -c < "$zip_file")
+          # Direct uploads are limited to 50 MB; bigger packages need S3 (use cfn-deploy).
+          (( size <= 52428800 )) || { echo "::error::Package is $size bytes; direct uploads are limited to 50 MB. Use cfn-deploy instead."; exit 1; }
+          echo "ZIP_FILE=$zip_file" >> "$GITHUB_ENV"
+          echo "Packaged $CODE_PATH ($size bytes)"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role-arn }}
+          role-session-name: gha-${{ github.run_id }}
+          aws-region: ${{ inputs.region }}
+
+      - name: Update function code
+        id: update
+        run: |
+          args=(--function-name "$FUNCTION" --zip-file "fileb://$ZIP_FILE" --output json)
+          [[ "$PUBLISH" == true ]] && args+=(--publish)
+          result=$(aws lambda update-function-code "${args[@]}")
+          version=$(jq -r '.Version' <<<"$result")
+          sha=$(jq -r '.CodeSha256' <<<"$result")
+
+          echo "Waiting for the update to finish ..."
+          aws lambda wait function-updated-v2 --function-name "$FUNCTION"
+          if [[ "$PUBLISH" == true ]]; then
+            aws lambda wait published-version-active --function-name "$FUNCTION" --qualifier "$version"
+          fi
+          if [[ -n "$ALIAS" ]]; then
+            aws lambda update-alias --function-name "$FUNCTION" --name "$ALIAS" --function-version "$version" >/dev/null
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "code-sha256=$sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Updated Lambda code: \`$FUNCTION\` ✅"
+            echo
+            echo "| Version | CodeSha256 | Alias |"
+            echo "|---|---|---|"
+            echo "| $version | $sha | ${ALIAS:-–} |"
+          } >> "$GITHUB_STEP_SUMMARY"

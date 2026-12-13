@@ -1,0 +1,24 @@
+# Copy to ONE of your repos and run once per region, before deploying any stack with local code.
+name: Bootstrap artifacts bucket
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        default: preview
+        options: [preview, deploy]
+      region:
+        type: string
+        default: us-east-1
+
+jobs:
+  bootstrap:
+    permissions:
+      id-token: write
+      contents: read
+    uses: r3rivera/r3-awsdeployer/.github/workflows/bootstrap.yml@v1
+    with:
+      action: ${{ inputs.action }}
+      region: ${{ inputs.region }}
+      role-arn: ${{ vars.AWS_ROLE_ARN }}

@@ -1,0 +1,138 @@
+# Reusable workflow: build a Docker image from the CALLER's repo and push it to an existing ECR
+# repository. Feed image-uri into cfn-deploy (parameter-overrides: ImageUri=...) to roll it out.
+#
+#   jobs:
+#     image:
+#       permissions: { id-token: write, contents: read }
+#       uses: r3rivera/r3-awsdeployer/.github/workflows/ecr-push.yml@v1
+#       with:
+#         repository: my-app-images
+#         context: services/api
+#         role-arn: ${{ vars.AWS_ROLE_ARN }}
+name: ECR image push
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        description: ECR repository name (create it first, e.g. with the ecr-repository example stack).
+        type: string
+        required: true
+      role-arn:
+        description: IAM role to assume through OIDC (the deployer role).
+        type: string
+        required: true
+      context:
+        description: Docker build context, relative to the caller's repo.
+        type: string
+        default: .
+      dockerfile:
+        description: Dockerfile path relative to the repo. Blank = <context>/Dockerfile.
+        type: string
+        default: ""
+      image-tag:
+        description: Image tag. Blank = the commit SHA.
+        type: string
+        default: ""
+      platform:
+        description: Target platform, e.g. linux/arm64 (Graviton, matches the Lambda examples) or linux/amd64.
+        type: string
+        default: linux/arm64
+      build-args:
+        description: Optional build arguments, one KEY=value per line. Not for secrets.
+        type: string
+        default: ""
+      region:
+        description: AWS region.
+        type: string
+        default: us-east-1
+      environment:
+        description: GitHub Environment in the caller's repo. Must match the role's trust policy.
+        type: string
+        default: production
+    outputs:
+      image-uri:
+        description: <registry>/<repository>@sha256:<digest>. Pinned by digest, so CloudFormation sees every new image.
+        value: ${{ jobs.push.outputs.image-uri }}
+      image-tag-uri:
+        description: <registry>/<repository>:<tag>
+        value: ${{ jobs.push.outputs.image-tag-uri }}
+      digest:
+        description: sha256:... image digest.
+        value: ${{ jobs.push.outputs.digest }}
+
+jobs:
+  push:
+    name: push ${{ inputs.repository }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 50
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      image-uri: ${{ steps.uri.outputs.image-uri }}
+      image-tag-uri: ${{ steps.uri.outputs.image-tag-uri }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Check inputs
+        id: inputs
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          IMAGE_TAG: ${{ inputs.image-tag }}
+          SHA: ${{ github.sha }}
+        run: |
+          [[ "$REPOSITORY" =~ ^[a-z0-9]+([._/-][a-z0-9]+)*$ ]] || { echo "::error::Invalid repository '$REPOSITORY'"; exit 1; }
+          tag="${IMAGE_TAG:-$SHA}"
+          [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || { echo "::error::Invalid image-tag '$tag'"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Check out caller repo
+        uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3 # cross-building e.g. arm64 on an x86 runner
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role-arn }}
+          role-session-name: gha-${{ github.run_id }}
+          aws-region: ${{ inputs.region }}
+          mask-aws-account-id: false # the registry host contains it; masked values are dropped from job outputs
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ inputs.platform }}
+          build-args: ${{ inputs.build-args }}
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/${{ inputs.repository }}:${{ steps.inputs.outputs.tag }}
+          # Lambda rejects image indexes that carry attestations; push a plain image.
+          provenance: false
+          sbom: false
+
+      - name: Outputs
+        id: uri
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPOSITORY: ${{ inputs.repository }}
+          TAG: ${{ steps.inputs.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          echo "image-uri=$REGISTRY/$REPOSITORY@$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "image-tag-uri=$REGISTRY/$REPOSITORY:$TAG" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Pushed image ✅"
+            echo
+            echo "- \`$REGISTRY/$REPOSITORY:$TAG\`"
+            echo "- \`$REGISTRY/$REPOSITORY@$DIGEST\`"
+          } >> "$GITHUB_STEP_SUMMARY"

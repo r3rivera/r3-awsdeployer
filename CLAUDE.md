@@ -4,31 +4,33 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repo is
 
-A thin deployer: CloudFormation templates in `templates/` are deployed to AWS from the GitHub Actions UI (`workflow_dispatch` in `.github/workflows/deploy.yml`, and deleted via `delete.yml`). There is no application code, build, or test suite — the "code" is templates, a few bash/Python scripts, and workflows. AWS access is via GitHub OIDC assuming the `github-actions-deployer` role; the repo holds no AWS keys.
+A library of **reusable GitHub Actions workflows** (`on: workflow_call`) that other repos call to deploy to AWS: `cfn-deploy`, `cfn-delete`, `cfn-validate`, `bootstrap`, `lambda-update-code`, `ecr-push` in `.github/workflows/`. Caller repos own their templates and code (`stacks/<name>/template.yaml`, optional `parameters.json`, `build.sh`, code folders). This repo deploys nothing itself; `examples/` holds example stacks and copy-paste caller workflows. README.md is the user guide with every input and output; keep it in sync with workflow changes.
 
-## Local checks (mirror `validate.yml`)
+There is no application code or build — the "code" is workflows, composite actions, bash/Python scripts, and templates. AWS access is via GitHub OIDC assuming the `github-actions-deployer` role; no AWS keys anywhere.
+
+## Local checks (mirror `self-test.yml`)
 
 ```bash
 pip install "cfn-lint>=1,<2" pyyaml
-bash scripts/check-template-list.sh               # deploy.yml + delete.yml dropdowns match templates/
-cfn-lint -- templates/<name>.yaml                 # lint one template
-cfn-lint --regions us-east-1 -- templates/<name>.yaml   # what deploy.yml runs
-jq -e 'type == "array" and all(.[]; has("ParameterKey") and has("ParameterValue"))' templates/<name>.parameters.json
+bash scripts/check-stacks.sh examples/stacks/*                 # template exists, cfn-lint (W3002 ignored), params shape, size
+bash scripts/check-stack-list.sh examples/stacks stack examples/caller-workflows/deploy.yml examples/caller-workflows/delete.yml
+cfn-lint -- templates/*.yaml                                    # builtin templates
+actionlint .github/workflows/*.yml examples/caller-workflows/*.yml
+shellcheck scripts/*.sh
 ```
 
-`scripts/cfn-deploy.sh <preview|deploy>` can be run locally with AWS credentials and env vars `TEMPLATE`, `STACK_NAME`, `AWS_REGION`, optional `PARAMS_FILE`. `preview` creates a change set, prints it, then deletes it (and the empty `REVIEW_IN_PROGRESS` stack if it was a CREATE). Without `GITHUB_STEP_SUMMARY` the summary goes to stdout. `scripts/cfn-delete.sh <preview|delete>` works the same way (needs `cfn-lint` importable; `delete` also needs `CONFIRM=$STACK_NAME`, and only touches stacks whose `source-repo` tag equals `${GITHUB_REPOSITORY:-local}`).
+W3002 ("may only work with package") is ignored on purpose: local code paths like `Code: functions/hello/` are packaged at deploy time.
+
+`scripts/cfn-deploy.sh <preview|deploy>` runs locally with AWS credentials and `TEMPLATE`, `STACK_NAME`, `AWS_REGION`, optional `PARAMS_FILE`, `PARAM_OVERRIDES`, `ARTIFACTS_BUCKET`. `scripts/cfn-delete.sh <preview|delete>` needs `STACK_NAME`, `AWS_REGION`, `cfn-lint` importable, and `CONFIRM=$STACK_NAME` for delete. Both treat `${GITHUB_REPOSITORY:-local}` as the owning repo.
 
 ## How the pieces fit
 
-- **scripts/resolve-inputs.sh** is shared by deploy.yml and delete.yml; it resolves inputs (stack name defaults to the template file name minus extension; validates stack name and region; refuses the `github-actions-deployer` stack), auto-picks `templates/<base>.parameters.json` if present. **deploy.yml** then runs cfn-lint, assumes the role via OIDC, then calls `scripts/cfn-deploy.sh`. It runs in the `production` GitHub Environment — the role's trust policy only accepts `repo:r3rivera/r3-awsdeployer:environment:production`, so don't rename/remove that. Job timeout is 55 min because role sessions cap at 1 hour. Both workflows share the concurrency group `cfn-<region>-<template>` so a deploy and a delete of the same stack can't overlap.
-- **cfn-deploy.sh** always goes through change sets (never `deploy`/`update-stack` directly). It picks CREATE vs UPDATE from current stack status, fails fast on `ROLLBACK_COMPLETE` or `*_IN_PROGRESS`, treats "no changes" as success, always passes `CAPABILITY_IAM CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND`, and tags stacks `managed-by=github-actions` / `source-repo`. Templates are sent inline via `--template-body`, so each must be ≤ 51,200 bytes.
-- **delete.yml / cfn-delete.sh** run all pre-checks before deleting: ownership tags, `deployer-protected`, termination protection, nested stack, imported exports, non-empty S3 buckets that would be deleted. They also list resources that will be left behind, using the *deployed* template's DeletionPolicy (`scripts/deletion-policies.py`, which parses YAML short-form intrinsics with cfn-lint's decoder). The stack is deleted by stack ID, not name.
-- **validate.yml** (PRs and pushes to main) runs `check-template-list.sh`, cfn-lint on all templates, and checks parameter-file shape.
-
-## Adding a template
-
-1. Add `templates/<name>.yaml` (optionally `templates/<name>.parameters.json` as `[{"ParameterKey": ..., "ParameterValue": ...}]`).
-2. Add `<name>.yaml` to the `template` → `options` list in both `deploy.yml` and `delete.yml`. GitHub choice options are static; validation fails if the list and the folder drift.
+- **Layering:** reusable workflow (`.github/workflows/*.yml`) → composite action (`.github/actions/{cfn-check,cfn-deploy,cfn-delete}`) → script (`scripts/`). Actions reach scripts via `$GITHUB_ACTION_PATH/../../../scripts`. This exists because a reusable workflow's `actions/checkout` checks out the *caller*, and the caller's token can't read this repo if it is private — but the runner can fetch actions from it. Consequence: workflows reference actions as `r3rivera/r3-awsdeployer/.github/actions/<name>@v1` (hardcoded; `uses:` can't take expressions). Breaking changes need a `v2` tag and updated refs. `lambda-update-code` and `ecr-push` are self-contained (inline `run:` + public actions).
+- **Caller context:** in a called workflow, `environment:` is the caller's environment (its reviewers gate the run), `github.repository` is the caller, and the OIDC token's `sub`/`repository`/`environment` describe the caller while `job_workflow_ref` names the workflow here. The role's trust policy (README "One-time setup") pins `job_workflow_ref` to `r3rivera/r3-awsdeployer/.github/workflows/*@refs/tags/v*` — don't add OIDC-using workflows here that shouldn't get deployer access, and don't rely on branch refs. The calling job must grant `id-token: write`. `role-arn` is an explicit input (callers pass `vars.AWS_ROLE_ARN`).
+- **resolve-inputs.sh** validates stack name (refuses `github-actions-deployer`), region, and `stack-dir` (relative, no `..`) or `builtin-template` (from `templates/`), writing `TEMPLATE`/`STACK_NAME`/`PARAMS_FILE` to `$GITHUB_ENV`.
+- **cfn-deploy.sh** merges `PARAM_OVERRIDES` (`Key=Value` lines) into `PARAMS_FILE`, runs `aws cloudformation package` against `$ARTIFACTS_BUCKET` (default `awsdeployer-artifacts-<account>-<region>`, created by `bootstrap.yml` from `templates/artifacts-bucket.yaml`; templates without local paths upload nothing), refuses to update a stack whose `source-repo` tag isn't the caller, then always uses change sets (CREATE vs UPDATE from status; fails fast on `ROLLBACK_COMPLETE`/`*_IN_PROGRESS`; "no changes" = success; capabilities IAM/NAMED_IAM/AUTO_EXPAND; tags `managed-by=github-actions`, `source-repo`). Writes `stack-outputs` (JSON object) to `$GITHUB_OUTPUT`. Packaged template must be ≤ 51,200 bytes.
+- **cfn-delete.sh** runs all pre-checks before deleting (ownership tags, `deployer-protected`, termination protection, nested stack, imported exports, non-empty buckets that would be deleted), lists left-behind resources from the *deployed* template's DeletionPolicy (`deletion-policies.py`, cfn-lint's decoder), deletes by stack ID.
+- Jobs with AWS access: `environment: ${{ inputs.environment }}` (default `production`), `timeout-minutes` ≤ 55 (role sessions cap at 1 hour), `mask-aws-account-id: false` where job outputs contain ARNs/registry hosts (masked values are dropped from outputs). cfn-deploy/cfn-delete/bootstrap share concurrency group `cfn-<region>-<stack-name>`.
 
 ## Constraints enforced by the deployer role's permissions boundary
 
@@ -40,6 +42,6 @@ Templates that violate these fail at deploy time with `AccessDenied`, not at lin
 - Resources tagged `deployer-protected=true` can't be modified, and that tag can't be added or removed.
 - The `github-actions-deployer` stack itself is off limits.
 
-## Template conventions (from `s3-bucket.yaml`)
+## Template conventions (from `examples/stacks/s3-bucket/template.yaml`)
 
-Stateful resources use `DeletionPolicy: Retain` and `UpdateReplacePolicy: Retain`; S3 buckets are encrypted, versioned, public-access-blocked, `BucketOwnerEnforced`, and deny non-TLS access via bucket policy.
+Stateful resources use `DeletionPolicy: Retain` and `UpdateReplacePolicy: Retain`; S3 buckets are encrypted, versioned, public-access-blocked, `BucketOwnerEnforced`, and deny non-TLS access via bucket policy. Multiple Lambdas: one LogGroup + Role + Function block per function, code in `functions/<name>/` (see `examples/stacks/lambda-function`).

@@ -1,0 +1,47 @@
+# CI for this repo itself (not callable). Uses the LOCAL composite actions, so a PR is
+# tested with its own changes rather than the published @v1.
+name: Self-test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check example stacks and example dropdowns
+        uses: ./.github/actions/cfn-check
+        with:
+          stack-dirs: examples/stacks/*
+          dropdown-workflows: examples/caller-workflows/deploy.yml examples/caller-workflows/delete.yml
+          dropdown-root: examples/stacks
+
+      - name: Lint builtin templates
+        run: cfn-lint -- templates/*.yaml
+
+      - name: Lint workflows (actionlint + shellcheck)
+        run: |
+          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint -color .github/workflows/*.yml examples/caller-workflows/*.yml
+
+      - name: Shellcheck scripts
+        run: shellcheck scripts/*.sh
+
+      - name: resolve-inputs.sh rejects bad input
+        run: |
+          export AWS_REGION=us-east-1 GITHUB_ENV=/dev/null
+          # Each bad case must fail; `&& exit 1` fails the step if one succeeds.
+          INPUT_STACK_NAME=ok INPUT_STACK_DIR=examples/stacks/s3-bucket bash scripts/resolve-inputs.sh
+          INPUT_STACK_NAME=ok INPUT_STACK_DIR=../etc bash scripts/resolve-inputs.sh && exit 1
+          INPUT_STACK_NAME=ok INPUT_STACK_DIR=/etc bash scripts/resolve-inputs.sh && exit 1
+          INPUT_STACK_NAME=github-actions-deployer bash scripts/resolve-inputs.sh && exit 1
+          INPUT_STACK_NAME='bad name' bash scripts/resolve-inputs.sh && exit 1
+          INPUT_STACK_NAME=ok INPUT_BUILTIN=artifacts-bucket bash scripts/resolve-inputs.sh

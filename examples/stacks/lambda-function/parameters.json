@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "Environment", "ParameterValue": "production" },
+  { "ParameterKey": "LogRetentionDays", "ParameterValue": "30" }
+]

@@ -1,0 +1,169 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Example - several Python Lambda functions in one stack. Each function has its code in
+  functions/<name>/, plus its own execution role and log group.
+
+# To add a function:
+#   1. Create functions/<name>/index.py with a handler(event, context).
+#   2. Copy one "Function: <name>" block below (LogGroup, Role, Function), rename the
+#      logical IDs and set FunctionName, Code and the per-function settings.
+#   3. Optionally add its outputs.
+# Each block is about 50 lines; the packaged template must stay under 51,200 bytes, so
+# split into another stacks/<app>/ folder well before that.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: production
+    AllowedPattern: "^[a-z0-9-]{1,20}$"
+
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+
+Resources:
+  # ===========================================================================
+  # Function: hello
+  # ===========================================================================
+  # Log groups are created explicitly (rather than by Lambda on first invoke) so
+  # retention is set and the stack owns them.
+  HelloLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-hello
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: environment
+          Value: !Ref Environment
+
+  # Path and PermissionsBoundary are required by the deployer role's permissions boundary.
+  # Grant this function's extra permissions here only, so each function stays least-privilege.
+  HelloRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Path: /workload/
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/github-actions/github-actions-deployer-boundary
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: write-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${HelloLogGroup.Arn}:*"
+      Tags:
+        - Key: environment
+          Value: !Ref Environment
+
+  HelloFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-hello
+      Description: Example function that says hello.
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      # Local folder, relative to this template; packaged and uploaded by cfn-deploy.sh.
+      Code: functions/hello/
+      Role: !GetAtt HelloRole.Arn
+      MemorySize: 128
+      Timeout: 10
+      LoggingConfig:
+        LogGroup: !Ref HelloLogGroup
+        LogFormat: JSON
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref Environment
+      Tags:
+        - Key: environment
+          Value: !Ref Environment
+
+  # ===========================================================================
+  # Function: worker
+  # ===========================================================================
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-worker
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: environment
+          Value: !Ref Environment
+
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Path: /workload/
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/github-actions/github-actions-deployer-boundary
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: write-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${WorkerLogGroup.Arn}:*"
+      Tags:
+        - Key: environment
+          Value: !Ref Environment
+
+  WorkerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-worker
+      Description: Example function that processes a batch of items.
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Code: functions/worker/
+      Role: !GetAtt WorkerRole.Arn
+      MemorySize: 256
+      Timeout: 60
+      LoggingConfig:
+        LogGroup: !Ref WorkerLogGroup
+        LogFormat: JSON
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref Environment
+      Tags:
+        - Key: environment
+          Value: !Ref Environment
+
+Outputs:
+  HelloFunctionName:
+    Value: !Ref HelloFunction
+  HelloFunctionArn:
+    Value: !GetAtt HelloFunction.Arn
+  WorkerFunctionName:
+    Value: !Ref WorkerFunction
+  WorkerFunctionArn:
+    Value: !GetAtt WorkerFunction.Arn

@@ -1,0 +1,74 @@
+# Reusable workflow: safely delete a CloudFormation stack the CALLER's repo deployed.
+#
+#   jobs:
+#     delete:
+#       permissions: { id-token: write, contents: read }
+#       uses: r3rivera/r3-awsdeployer/.github/workflows/cfn-delete.yml@v1
+#       with:
+#         stack-name: my-app-my-stack
+#         action: preview          # or delete (then confirm must equal stack-name)
+#         confirm: ${{ inputs.confirm }}
+#         role-arn: ${{ vars.AWS_ROLE_ARN }}
+name: CloudFormation delete
+
+on:
+  workflow_call:
+    inputs:
+      stack-name:
+        description: Stack to delete. Must be tagged source-repo=<caller repo>.
+        type: string
+        required: true
+      role-arn:
+        description: IAM role to assume through OIDC (the deployer role).
+        type: string
+        required: true
+      action:
+        description: preview (run checks, list what is deleted / left behind) or delete.
+        type: string
+        default: preview
+      confirm:
+        description: For delete, must equal stack-name.
+        type: string
+        default: ""
+      region:
+        description: AWS region.
+        type: string
+        default: us-east-1
+      environment:
+        description: GitHub Environment in the caller's repo. Must match the role's trust policy.
+        type: string
+        default: production
+
+jobs:
+  delete:
+    name: delete ${{ inputs.action }} ${{ inputs.stack-name }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 55
+    permissions:
+      id-token: write
+      contents: read
+    concurrency:
+      group: cfn-${{ inputs.region }}-${{ inputs.stack-name }}
+      cancel-in-progress: false
+    steps:
+      - name: Check inputs
+        env:
+          ACTION: ${{ inputs.action }}
+        run: |
+          [[ "$ACTION" == preview || "$ACTION" == delete ]] || { echo "::error::action must be preview or delete (got '$ACTION')"; exit 1; }
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role-arn }}
+          role-session-name: gha-${{ github.run_id }}
+          aws-region: ${{ inputs.region }}
+
+      - name: ${{ inputs.action == 'delete' && 'Delete stack' || 'Preview delete' }}
+        uses: r3rivera/r3-awsdeployer/.github/actions/cfn-delete@v1
+        with:
+          stack-name: ${{ inputs.stack-name }}
+          action: ${{ inputs.action }}
+          confirm: ${{ inputs.confirm }}
+          region: ${{ inputs.region }}

@@ -1,0 +1,63 @@
+name: CloudFormation deploy
+description: >-
+  Package local code paths, create a change set, then show it (preview) or execute it (deploy).
+  Expects AWS credentials to be configured already. Used by the cfn-deploy and bootstrap workflows.
+
+inputs:
+  stack-name:
+    description: CloudFormation stack name.
+    required: true
+  stack-dir:
+    description: Folder (relative to the workspace) holding template.yaml and optional parameters.json.
+    required: false
+    default: ""
+  builtin-template:
+    description: Instead of stack-dir, a template shipped in this repo's templates/ folder (e.g. artifacts-bucket).
+    required: false
+    default: ""
+  action:
+    description: preview or deploy.
+    required: false
+    default: preview
+  region:
+    description: AWS region.
+    required: true
+  parameter-overrides:
+    description: Optional Key=Value lines, added to / replacing values from parameters.json.
+    required: false
+    default: ""
+  artifacts-bucket:
+    description: Bucket for packaged code. Blank = awsdeployer-artifacts-<account>-<region>.
+    required: false
+    default: ""
+
+outputs:
+  stack-outputs:
+    description: The stack's outputs as a JSON object ({} if none or the stack doesn't exist).
+    value: ${{ steps.deploy.outputs.stack-outputs }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve inputs
+      shell: bash
+      env:
+        INPUT_STACK_NAME: ${{ inputs.stack-name }}
+        INPUT_STACK_DIR: ${{ inputs.stack-dir }}
+        INPUT_BUILTIN: ${{ inputs.builtin-template }}
+        AWS_REGION: ${{ inputs.region }}
+        ACTION: ${{ inputs.action }}
+      run: |
+        [[ "$ACTION" == preview || "$ACTION" == deploy ]] || { echo "::error::action must be preview or deploy (got '$ACTION')"; exit 1; }
+        [[ -n "$INPUT_STACK_DIR" || -n "$INPUT_BUILTIN" ]] || { echo "::error::Give stack-dir or builtin-template"; exit 1; }
+        bash "$GITHUB_ACTION_PATH/../../../scripts/resolve-inputs.sh"
+
+    - name: Preview or deploy
+      id: deploy
+      shell: bash
+      env:
+        AWS_REGION: ${{ inputs.region }}
+        ACTION: ${{ inputs.action }}
+        PARAM_OVERRIDES: ${{ inputs.parameter-overrides }}
+        ARTIFACTS_BUCKET: ${{ inputs.artifacts-bucket }}
+      run: bash "$GITHUB_ACTION_PATH/../../../scripts/cfn-deploy.sh" "$ACTION"

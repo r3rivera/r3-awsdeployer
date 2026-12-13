@@ -1,0 +1,118 @@
+# Reusable workflow: deploy one CloudFormation stack from a folder in the CALLER's repo.
+#
+#   jobs:
+#     deploy:
+#       permissions: { id-token: write, contents: read }
+#       uses: r3rivera/r3-awsdeployer/.github/workflows/cfn-deploy.yml@v1
+#       with:
+#         stack-dir: stacks/my-stack
+#         stack-name: my-app-my-stack
+#         action: preview          # or deploy
+#         role-arn: ${{ vars.AWS_ROLE_ARN }}
+#
+# See README.md for every input.
+name: CloudFormation deploy
+
+on:
+  workflow_call:
+    inputs:
+      stack-dir:
+        description: Folder in the caller's repo with template.yaml, optional parameters.json, build.sh and code.
+        type: string
+        required: true
+      stack-name:
+        description: CloudFormation stack name. Prefix it with your app/repo name; it must be unique in the account and region.
+        type: string
+        required: true
+      role-arn:
+        description: IAM role to assume through OIDC (the deployer role).
+        type: string
+        required: true
+      action:
+        description: preview (show the change set, change nothing) or deploy.
+        type: string
+        default: preview
+      region:
+        description: AWS region.
+        type: string
+        default: us-east-1
+      environment:
+        description: GitHub Environment in the caller's repo. Must match the role's trust policy.
+        type: string
+        default: production
+      parameter-overrides:
+        description: Optional Key=Value lines that add to / replace parameters.json values (e.g. ImageUri=...).
+        type: string
+        default: ""
+      artifacts-bucket:
+        description: Bucket for packaged code. Blank = awsdeployer-artifacts-<account>-<region> (see bootstrap.yml).
+        type: string
+        default: ""
+    outputs:
+      stack-outputs:
+        description: The stack's outputs as a JSON object, e.g. fromJSON(needs.deploy.outputs.stack-outputs).FunctionArn
+        value: ${{ jobs.cloudformation.outputs.stack-outputs }}
+
+jobs:
+  cloudformation:
+    name: ${{ inputs.action }} ${{ inputs.stack-name }}
+    runs-on: ubuntu-latest
+    # Resolves to the CALLER's environment: its protection rules (required reviewers) apply,
+    # and its name is in the OIDC token the role's trust policy checks.
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 55 # deployer role sessions last 1 hour max
+    permissions:
+      id-token: write
+      contents: read
+    # Same group as cfn-delete.yml so a deploy and a delete of one stack never overlap.
+    concurrency:
+      group: cfn-${{ inputs.region }}-${{ inputs.stack-name }}
+      cancel-in-progress: false
+    outputs:
+      stack-outputs: ${{ steps.deploy.outputs.stack-outputs }}
+    steps:
+      - name: Check inputs
+        env:
+          ACTION: ${{ inputs.action }}
+        run: |
+          [[ "$ACTION" == preview || "$ACTION" == deploy ]] || { echo "::error::action must be preview or deploy (got '$ACTION')"; exit 1; }
+
+      - name: Check out caller repo
+        uses: actions/checkout@v4
+
+      - name: Lint and check the stack folder
+        uses: r3rivera/r3-awsdeployer/.github/actions/cfn-check@v1
+        with:
+          stack-dirs: ${{ inputs.stack-dir }}
+          region: ${{ inputs.region }}
+
+      # Optional <stack-dir>/build.sh (e.g. install dependencies next to Lambda code).
+      # Runs before AWS credentials exist; what it writes is packaged by the deploy step.
+      - name: Build
+        env:
+          STACK_DIR: ${{ inputs.stack-dir }}
+        run: |
+          if [[ -f "$STACK_DIR/build.sh" ]]; then
+            (cd "$STACK_DIR" && bash build.sh)
+          else
+            echo "No $STACK_DIR/build.sh; nothing to build."
+          fi
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role-arn }}
+          role-session-name: gha-${{ github.run_id }}
+          aws-region: ${{ inputs.region }}
+          mask-aws-account-id: false # ARNs in stack outputs would otherwise be dropped from job outputs
+
+      - name: ${{ inputs.action == 'deploy' && 'Deploy stack' || 'Preview change set' }}
+        id: deploy
+        uses: r3rivera/r3-awsdeployer/.github/actions/cfn-deploy@v1
+        with:
+          stack-dir: ${{ inputs.stack-dir }}
+          stack-name: ${{ inputs.stack-name }}
+          action: ${{ inputs.action }}
+          region: ${{ inputs.region }}
+          parameter-overrides: ${{ inputs.parameter-overrides }}
+          artifacts-bucket: ${{ inputs.artifacts-bucket }}
